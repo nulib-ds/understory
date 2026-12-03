@@ -53,6 +53,24 @@ Parameters:
     Type: String
     Default: ""
     Description: "Route53 hosted zone for BaseDomainName. Optional: leave blank to set the domains up but manage the three DNS records elsewhere."
+  # --- Backup ------------------------------------------------------------------
+  # A safety net for the IIIF bucket, off unless chosen: AWS Backup snapshots
+  # of the whole bucket, to restore it as it was on a given day. See "Backup"
+  # in AGENTS.md.
+  BackupSchedule:
+    Type: String
+    Default: none
+    AllowedValues: [none, daily, weekly]
+    Description: "Back up the IIIF bucket with AWS Backup: none, daily, or weekly (Sundays), at 05:00 UTC. Anything but none turns on versioning for the IIIF bucket, which AWS Backup requires; old versions are deleted after a day. The source bucket is never backed up."
+  BackupRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: "Days each backup is kept. Ignored while BackupSchedule is none. A change applies to backups taken after it; earlier ones keep the retention they were taken with."
+  BackupAlertEmail:
+    Type: String
+    Default: ""
+    Description: "Optional: an address emailed whenever a backup fails. AWS first emails it a confirmation link, which must be clicked. In a public repo, use a shared list rather than a person's address. Ignored while BackupSchedule is none."
 
 Globals:
   Function:
@@ -88,6 +106,11 @@ Conditions:
   ManageDns: !And
     - !Condition HasCustomDomain
     - !Not [!Equals [!Ref HostedZoneId, ""]]
+  BackupEnabled: !Not [!Equals [!Ref BackupSchedule, none]]
+  BackupWeekly: !Equals [!Ref BackupSchedule, weekly]
+  BackupAlerts: !And
+    - !Condition BackupEnabled
+    - !Not [!Equals [!Ref BackupAlertEmail, ""]]
 
 # The release this template is. scripts/release.py writes the version in;
 # a stack deployed from source reports 0.0.0-dev.
@@ -161,14 +184,33 @@ Resources:
     UpdateReplacePolicy: Retain
     Properties:
       BucketName: !Sub "${AWS::StackName}-iiif"
-      # The same rule as the source bucket, for the multipart writes that land
-      # here: lib-storage uploads during import, and MediaConvert's own.
+      # Only for AWS Backup, which refuses an unversioned bucket. Nothing in the
+      # app reads an old version: a restore is a whole bucket from the backup
+      # vault, never one file from here.
+      VersioningConfiguration: !If
+        - BackupEnabled
+        - Status: Enabled
+        - !Ref AWS::NoValue
       LifecycleConfiguration:
         Rules:
+          # The same rule as the source bucket, for the multipart writes that
+          # land here: lib-storage uploads during import, and MediaConvert's own.
           - Id: AbortIncompleteMultipartUploads
             Status: Enabled
             AbortIncompleteMultipartUpload:
               DaysAfterInitiation: 3
+          # Keeps versioning from costing more than a day's worth of storage.
+          # An overwritten or deleted object's old version is gone a day later
+          # (each backup has already copied what was current when it ran), and
+          # a delete marker left with no versions behind it goes too. Kept
+          # whatever BackupSchedule says: on an unversioned bucket it does
+          # nothing, and after backup is turned off it still clears what
+          # versioning left behind.
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+            ExpiredObjectDeleteMarker: true
       # Nothing reaches this bucket directly any more: every IIIF document is
       # served through IIIFDistribution, which reads via OAC. The website
       # endpoint went with it — it was already unused, because IIIF_BASE_URL has
@@ -228,6 +270,145 @@ Resources:
             Condition:
               StringEquals:
                 "AWS:SourceArn": !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${IIIFDistribution}"
+
+  # --- Backup -----------------------------------------------------------------
+  # Everything here exists only while BackupSchedule is daily or weekly. The
+  # plan backs up the whole IIIF bucket on that schedule into a vault of the
+  # stack's own, and each backup expires BackupRetentionDays later. Periodic
+  # snapshots, not continuous backup: a restore picks a day, never a minute.
+  # The first backup copies everything; each later one only what changed.
+  #
+  # A restore never overwrites: it skips every key the destination already
+  # holds. So it brings back what was deleted, but to undo files that were
+  # overwritten, restore into a new bucket and copy back from there.
+
+  # Retained, like the data buckets: deleting the stack, or setting
+  # BackupSchedule back to none, leaves the vault and every backup in it, each
+  # still expiring on its own schedule. (AWS Backup refuses to delete a vault
+  # that holds backups anyway.) A vault of its own rather than the account's
+  # Default one, which CloudFormation does not create, and so it is plain which
+  # instance a backup belongs to.
+  BackupVault:
+    Type: AWS::Backup::BackupVault
+    Condition: BackupEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BackupVaultName: !Sub "${AWS::StackName}-backup"
+
+  # Takes the backups, and is the role a person chooses to restore one (the
+  # BackupRoleArn output). "AWSBackup" must stay in the logical id, and so in
+  # the generated name: AWS Backup's own managed policies let a user pass only
+  # roles whose names contain it. Retained with the vault, because a backup
+  # whose role is gone can no longer expire: it lingers, billed, as EXPIRED.
+  # A retained role also leaves a way to restore after the stack is deleted.
+  AWSBackupRole:
+    Type: AWS::IAM::Role
+    Condition: BackupEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "AWS Backup's role for ${AWS::StackName}-iiif: backup and restore"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: backup.amazonaws.com
+            Action: sts:AssumeRole
+      # The general AWSBackupServiceRolePolicyForBackup has no S3 permissions;
+      # these two are S3's own, and have no service-role/ path.
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AWSBackupServiceRolePolicyForS3Backup
+        - arn:aws:iam::aws:policy/AWSBackupServiceRolePolicyForS3Restore
+
+  BackupPlan:
+    Type: AWS::Backup::BackupPlan
+    Condition: BackupEnabled
+    Properties:
+      BackupPlan:
+        BackupPlanName: !Sub "${AWS::StackName}-iiif"
+        BackupPlanRule:
+          - RuleName: iiif-bucket
+            TargetBackupVault: !Ref BackupVault
+            # 05:00 UTC: late evening in the Americas, when nobody is editing.
+            ScheduleExpression: !If
+              - BackupWeekly
+              - "cron(0 5 ? * SUN *)"
+              - "cron(0 5 ? * * *)"
+            Lifecycle:
+              DeleteAfterDays: !Ref BackupRetentionDays
+        # Both default to enabled. The bucket has ACLs turned off (bucket owner
+        # enforced), and a backup that carries ACLs cannot be restored into a
+        # bucket like that: the restore job fails. Nothing here tags objects.
+        AdvancedBackupSettings:
+          - ResourceType: S3
+            BackupOptions:
+              BackupACLs: disabled
+              BackupObjectTags: disabled
+
+  # By ARN, so AWS Backup's per-region "service opt-in" settings do not apply:
+  # they filter only tag-based selections.
+  BackupSelection:
+    Type: AWS::Backup::BackupSelection
+    Condition: BackupEnabled
+    Properties:
+      BackupPlanId: !Ref BackupPlan
+      BackupSelection:
+        SelectionName: iiif-bucket
+        IamRoleArn: !GetAtt AWSBackupRole.Arn
+        Resources:
+          - !GetAtt IIIFBucket.Arn
+
+  # A failed backup emails BackupAlertEmail, if set. This matters more than it
+  # looks: backups expire whether or not newer ones succeed, so if the bucket
+  # were deleted and nobody noticed, BackupRetentionDays later there would be
+  # nothing left to restore. The email is the raw EventBridge event.
+  BackupAlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: BackupAlerts
+    Properties:
+      DisplayName: !Sub "${AWS::StackName} backup"
+
+  BackupAlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: BackupAlerts
+    Properties:
+      TopicArn: !Ref BackupAlertTopic
+      Protocol: email
+      Endpoint: !Ref BackupAlertEmail
+
+  BackupAlertRule:
+    Type: AWS::Events::Rule
+    Condition: BackupAlerts
+    Properties:
+      Description: !Sub "A backup of ${AWS::StackName}-iiif did not complete"
+      EventPattern:
+        source: [aws.backup]
+        detail-type: [Backup Job State Change]
+        detail:
+          backupVaultName: [!Ref BackupVault]
+          state: [FAILED, ABORTED, EXPIRED, PARTIAL]
+      Targets:
+        - Id: email
+          Arn: !Ref BackupAlertTopic
+
+  BackupAlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: BackupAlerts
+    Properties:
+      Topics:
+        - !Ref BackupAlertTopic
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref BackupAlertTopic
+            Condition:
+              ArnEquals:
+                "aws:SourceArn": !GetAtt BackupAlertRule.Arn
 
   # --- CDN --------------------------------------------------------------------
 
@@ -1943,6 +2124,14 @@ Outputs:
     Value: !Sub "${AWS::StackName}-source"
   IIIFBucketName:
     Value: !Sub "${AWS::StackName}-iiif"
+  BackupVaultName:
+    Condition: BackupEnabled
+    Description: "The IIIF bucket's backups: AWS Backup > Backup vaults > this name. Retained if the stack is deleted."
+    Value: !Ref BackupVault
+  BackupRoleArn:
+    Condition: BackupEnabled
+    Description: "The IAM role to choose when restoring a backup. Retained if the stack is deleted."
+    Value: !GetAtt AWSBackupRole.Arn
   IIIFImageFunctionArn:
     Value: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-iiif-image"
   IiifEndpoint:
