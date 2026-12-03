@@ -223,5 +223,8 @@ sam deploy
 ```
 
 Delete the throwaway instance's stack, and its two retained data buckets,
-afterwards. The candidate's objects stay in the release bucket, like every
+afterwards. If it turned backup on, its backup vault and `AWSBackupRole`
+are retained too: delete the vault's recovery points, then the vault and the
+role. A bucket that was versioned needs **Empty** in the S3 console, which
+deletes old versions as well, before it can be deleted. The candidate's objects stay in the release bucket, like every
 other version's.

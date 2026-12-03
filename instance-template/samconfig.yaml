@@ -43,3 +43,11 @@ default:
         - BaseDomainName=""
         - CertificateArn=""
         - HostedZoneId=""
+        # Backups of the IIIF bucket, with AWS Backup: none, daily or weekly,
+        # each kept BackupRetentionDays. Recommended for production; see
+        # "Backups" in README.md. Turning it on also turns on versioning for
+        # the IIIF bucket. BackupAlertEmail is emailed when a backup fails:
+        # this file is public, so use a shared list, not a person's address.
+        - BackupSchedule=none
+        - BackupRetentionDays=30
+        - BackupAlertEmail=""

@@ -6,6 +6,17 @@ Release notes. A major version's section says what an instance must do under
 
 ## Unreleased
 
+- Optional backups of the IIIF bucket, with AWS Backup. Three new
+  parameters: `BackupSchedule` (`none`, `daily` or `weekly`; default `none`),
+  `BackupRetentionDays` (default 30), and `BackupAlertEmail` (optional,
+  emailed when a backup fails). Anything but `none` creates a backup vault
+  and a role, both kept if the stack is deleted, and a plan that snapshots
+  the whole bucket at 05:00 UTC. It also turns on versioning for the IIIF bucket,
+  which AWS Backup requires. A new lifecycle rule, there whether backup is on
+  or not, deletes old versions after a day, and delete markers once nothing
+  is left behind them. "Backups" in the instance README covers turning it
+  on, checking it, and restoring. With the default, an upgrade changes
+  nothing but that lifecycle rule.
 - The instance template's deploy workflow skips its deploy job until the
   repo sets `AWS_REGION`, instead of failing on every push to `main`. That
   covers the template repo itself and any instance deployed by hand. Before,

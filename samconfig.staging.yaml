@@ -44,3 +44,8 @@ default:
         - SearchIndexPrefix=""
         - ProjectName=understory
         - BaseDomainName=rdc-staging.library.northwestern.edu
+        # Backed up so every release's backup resources deploy here before any
+        # instance takes them. A short retention: staging is not a safety net.
+        - BackupSchedule=daily
+        - BackupRetentionDays=7
+        - BackupAlertEmail=""
