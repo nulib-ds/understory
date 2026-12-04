@@ -146,6 +146,11 @@ instance's account. Before any restore:
 **A restore never overwrites a file.** It skips every key the destination
 bucket already has. So it brings back deleted files, but it does not undo
 damaged ones. For those, restore into a new bucket and copy back from there.
+A restore's destination must have versioning on, so make a scratch bucket
+that way first. In the restore form, choose the stack's role, named in its
+`BackupRoleArn` output (`<stack>-AWSBackupRole-…`). The console offers its
+Default role first, which has no S3 permissions, so the restore fails with
+access denied.
 
 **Afterwards,** clear the CDN's cache (a CloudFront invalidation of `/*` on
 the stack's `IIIFDistributionId`), and publish each collection again so that

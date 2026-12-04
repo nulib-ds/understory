@@ -4,7 +4,10 @@ Every release has a section, headed `## <version>`, which becomes its GitHub
 Release notes. A major version's section says what an instance must do under
 **Upgrading**. See RELEASING.md.
 
-## Unreleased
+## 1.1.0
+
+Adds optional backups of the IIIF bucket, and stops the instance template's
+deploy workflow from failing before a repo has set it up.
 
 - Optional backups of the IIIF bucket, with AWS Backup. Three new
   parameters: `BackupSchedule` (`none`, `daily` or `weekly`; default `none`),
