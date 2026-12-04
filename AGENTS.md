@@ -715,6 +715,13 @@ backup or an old version. Load-bearing:
   and a raw change set must name every parameter's previous value or reset
   it.
 
+> **Checked on staging, 2026-12-04**, after its first nightly backup: a
+> whole-bucket restore into a versioned scratch bucket matched the live
+> bucket's object count and bytes (1,610 objects), and kept Content-Type and
+> a TIFF's `width`/`height`/`pages` metadata. Staging has no A/V, so
+> `media.json`'s `no-cache` is untested. The console's Default role failed
+> with access denied; the stack's `AWSBackupRole` worked.
+
 ## Project Structure
 ```
 app/
