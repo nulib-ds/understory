@@ -653,6 +653,75 @@ the published member is still the hash of the working bytes.
 
 **Publishing never re-copies images.** A pyramid TIFF is the same object for a draft and a live work, and the Image API is one endpoint. Publishing moves presentation JSON only.
 
+## Backup
+
+Optional, per stack: `BackupSchedule` (`none`, `daily`, `weekly`; default
+`none`), `BackupRetentionDays` (default 30) and `BackupAlertEmail`. Anything
+but `none` has AWS Backup take periodic snapshots of the whole IIIF bucket at
+05:00 UTC, into a vault of the stack's own (`<stack>-backup`). The source
+bucket is never backed up: originals are not kept (see **Priorities**). How
+to turn it on, check it and restore is in `instance-template/README.md`,
+"Backups", because instances are what turn it on.
+
+It is a safety net for two cases only: the bucket's files are deleted, or a
+bad release damages the documents and the whole bucket is easier to put back
+than repair. It is not undo for a single edit, and nothing in the app reads a
+backup or an old version. Load-bearing:
+
+- **Versioning is on only while backup is, because AWS Backup refuses an
+  unversioned bucket.** The `ExpireOldVersions` lifecycle rule deletes a
+  replaced version after a day, and a delete marker once nothing is left
+  behind it. It is unconditional: a no-op on an unversioned bucket, and after
+  backup is turned off it still clears what versioning left. (S3 can only
+  suspend versioning, and CloudFormation does not say what removing
+  `VersioningConfiguration` does, so the rule is what keeps the cost bounded
+  either way.) A short window also keeps backups small: each one stores every
+  version in the bucket when it runs, and AWS Backup bills each object and
+  each delete marker as at least 128 KB.
+- **The vault and `AWSBackupRole` are both `Retain`.** A stack delete, or
+  setting `BackupSchedule` back to `none`, leaves the backups to expire on
+  their own dates. AWS Backup will not delete a vault holding backups. And a
+  backup whose role is gone can no longer expire: it lingers, billed, as
+  `EXPIRED`. Like the retained data buckets, a retained vault blocks creating
+  a new stack of the same name with backup on.
+- **`AWSBackup` stays in the role's logical id**, and so in its generated
+  name. AWS Backup's managed user policies let people pass only roles whose
+  names contain it, and this is the role a person picks to restore.
+- **ACLs and object tags are left out of the backups.** Both default to on.
+  The bucket has ACLs turned off (bucket owner enforced), and a restore of a
+  backup carrying ACLs into a bucket like that fails. Nothing here tags
+  objects.
+- **The selection names the bucket by ARN**, so AWS Backup's per-region
+  service opt-in does not apply. Opt-in filters only tag-based selections.
+- **A restore never overwrites.** It skips every key the destination already
+  has, so it brings back deleted files but not overwritten ones. Undoing
+  damage means restoring into a scratch bucket and syncing back.
+- **The alert is an EventBridge rule scoped to the vault's name**
+  (`detail.backupVaultName`), on `FAILED`, `ABORTED`, `EXPIRED` and
+  `PARTIAL`, publishing the raw event to an SNS email subscription. It matters
+  because backups expire whether or not newer ones succeed: a deleted bucket
+  nobody noticed would have nothing left to restore `BackupRetentionDays`
+  later.
+- Continuous backup (point-in-time) was not chosen: a restore to the day is
+  enough, and periodic snapshots are simpler. Cross-account and cross-region
+  copies were left out, because an instance may have one account. An
+  institution that wants them can add them outside the stack.
+- **A restore brings back objects, never the bucket's settings.** If the
+  bucket itself is deleted, it has to be made again by hand, with the same
+  name, versioning, `IIIFBucketPolicy` and the lifecycle rules, before
+  restoring into it. CloudFormation's drift-aware
+  change sets (`--deployment-mode REVERT_DRIFT`) can recreate a deleted
+  bucket, but not its `AWS::S3::BucketPolicy`, which has no drift detection,
+  and a raw change set must name every parameter's previous value or reset
+  it.
+
+> **Checked on staging, 2026-12-04**, after its first nightly backup: a
+> whole-bucket restore into a versioned scratch bucket matched the live
+> bucket's object count and bytes (1,610 objects), and kept Content-Type and
+> a TIFF's `width`/`height`/`pages` metadata. Staging has no A/V, so
+> `media.json`'s `no-cache` is untested. The console's Default role failed
+> with access denied; the stack's `AWSBackupRole` worked.
+
 ## Project Structure
 ```
 app/
@@ -741,7 +810,7 @@ There are three kinds of stack, and two ways to deploy one:
 |---|---|---|---|
 | `<you>-dev-understory` | your working tree | you: `scripts/build.sh`, then `sam deploy` | `samconfig.<you>.yaml`, on your machine; start from `samconfig.yaml.example` |
 | `staging-understory` | the `staging` branch | `.github/workflows/deploy.yml`, on every push to `staging` | `samconfig.staging.yaml`, tracked at the repo root |
-| An instance: `production-understory`, or another institution's | a published release | its own instance repo: `scripts/upgrade`, then `sam deploy` | `samconfig.yaml` in that repo |
+| An instance: NU's `understory-digital-scholarship`, or another institution's | a published release | its own instance repo: `scripts/upgrade`, then `sam deploy` | `samconfig.yaml` in that repo |
 
 Branches flow **feature branch → `staging` → `main`**. Pull requests from a
 feature branch target `staging`, and merging one deploys it to staging.
@@ -1051,19 +1120,21 @@ Production's two buckets were backed up first (2026-11-17).
 2. **Releases: done, 2026-11-17.** 1.0.0 is in `understory-releases-us-east-1`,
    private, and readable by the production account (`ReaderAccountIds`).
    `Public=true` waits until releases are shared beyond NU.
-3. **NU's instance: laid out, not deployed.** It is
-   `nulib-ds/understory-digital-scholarship` (public), in the production
-   account, on v1.0.0 until it takes 1.0.1, before its first deploy. It
-   replaces `production-understory` and takes over its three hostnames, so the documents restored from the backup need no
-   rewriting and every Canopy site's links keep working. Its `RUNBOOK.md` is
-   the procedure; it needs an administrator in the production account. In
-   short:
-   - create the stack without a domain;
-   - restore the backup, the IIIF bucket before the source bucket, so the
-     converters skip everything;
-   - clear production's domain in place, so its distributions let the names
-     go, and deploy the new stack with them;
-   - republish each collection to rebuild search, and invite every user again.
+3. **NU's instance: live, 2026-11-19.** `understory-digital-scholarship`,
+   from the public repo `nulib-ds/understory-digital-scholarship`, runs v1.0.1
+   in the production account, and has taken over production's three hostnames,
+   so the restored documents needed no rewriting and every Canopy site's links
+   still work. Its `RUNBOOK.md` records the procedure as run. In short:
+   - the stack was created without a domain;
+   - the backup's IIIF bucket was restored into it, and its source bucket was
+     not: the originals are not kept (see the lifecycle item below);
+   - production's domain was cleared in place, through a reviewed change set,
+     and the new stack deployed with it;
+   - each collection was republished to rebuild search, and its users invited
+     again.
+
+   `production-understory` still exists, with no hostnames and no editors,
+   until it is retired.
 4. **Branches.** `mat-dev` is deleted, and `kdid-dev` too (2026-11-19), once
    kdid's dev stack had dropped Amplify.
 
@@ -1071,19 +1142,17 @@ Production's two buckets were backed up first (2026-11-17).
 
 As of 2026-11-19. Tick items off here as they land, so this stays the one list.
 
-- [ ] **kdid: the production cutover.** Follow `RUNBOOK.md` in
-  `nulib-ds/understory-digital-scholarship`. It needs AWSAdministratorAccess in
-  the production account, because the stack creates IAM roles, which the
-  PowerUser role cannot. Ask Mat for the backup's location, which is
-  deliberately not in any repo. In short:
-  0. Take 1.0.1 (`scripts/upgrade 1.0.1`): 1.0.0's admin router breaks moving
-     to a work's page from within the UI.
-  1. Create the stack without a domain.
-  2. Restore the backup, the IIIF bucket before the source bucket.
-  3. In an agreed window, about 30 minutes of public downtime: clear
-     production's domain in place, then deploy the new stack with it.
-  4. Republish each collection to rebuild search, and invite every user again.
-  5. Later, delete `production-understory`'s stack; its buckets are kept.
+- [x] **kdid: the production cutover.** Done 2026-11-19, following
+  `RUNBOOK.md` in `nulib-ds/understory-digital-scholarship`, on v1.0.1. All
+  three untried pieces worked: Lambda in the production account read its code
+  from the release bucket in the staging account; serverless-iiif's nested
+  stack deployed under the 30-character stack name; and clearing production's
+  domain in place freed the names for the new stack.
+- [ ] **kdid: retire `production-understory`.** When the new instance has run
+  for a while: `aws cloudformation delete-stack --stack-name
+  production-understory`, in the production account (runbook, step 8). Its two
+  data buckets are kept. Its source bucket and the backup are then the only
+  copies of the originals, so delete those deliberately, if ever.
 - [x] **kdid: move `kdid-dev-understory` off Amplify.** Done 2026-11-19. In
   `samconfig.kdid.yaml`, remove `GitHubRepo`, `GitHubBranch`,
   `GitHubOAuthToken`, `UIAutoBuild`, `ImageApiForceHost` and
@@ -1100,12 +1169,22 @@ As of 2026-11-19. Tick items off here as they land, so this stays the one list.
   - the `production` environment itself;
   - the `understory-github-actions-production` role stack;
   - `understory/` in `nulib/tfvars`.
-- [ ] **The next release, 1.0.1.** `CHANGELOG.md`'s section renamed to
-  `## 1.0.1` and `package.json` bumped; merge `staging` into `main` with a
-  merge commit. It is the first release whose template job runs on its own:
-  check that `nulib-ds/understory-template` then reads "Understory v1.0.1."
+- [x] **The next release, 1.0.1.** Done 2026-11-19, merged with a merge
+  commit. The template job ran on its own, and `nulib-ds/understory-template`
+  reads "Understory v1.0.1."
 - [ ] **Later: share releases beyond NU.** Add a LICENSE, then deploy the
   `understory-releases` stack with `Public=true`.
+- [ ] **Later: expire originals in the source bucket.** NU keeps no originals
+  (a presentation system, not a preservation one), so a lifecycle rule on
+  `SourceBucket` belongs in the template, in a release. Decide how long an
+  original lives: past its conversion, and past an A/V transcode. And decide
+  what an unattached A/V upload's expiry means: the work's recovery list reads
+  the source bucket, so it drops off.
+- [ ] **kdid: back up production's IIIF bucket.** Once a release carries
+  **Backup** (above): in the instance repo, `scripts/upgrade` to it, set
+  `BackupSchedule=daily` and `BackupRetentionDays=30`, deploy, check the next
+  day's recovery point, and try one restore into a scratch bucket (instance
+  README, "Backups").
 
 ### Tags come from the config, not the template
 
@@ -1224,7 +1303,8 @@ The project is **Understory** everywhere: the UI, the repo
 | | Shape | Example |
 |---|---|---|
 | Personal dev stack | `<owner>-dev-understory` | `mat-dev-understory` |
-| Shared environment | `<env>-understory` | `staging-understory`, `production-understory` |
+| Shared environment | `<env>-understory` | `staging-understory` |
+| Instance | its instance repo's name | `understory-digital-scholarship` (`SearchCollectionName=understory-ds`) |
 | Packages | `understory`, `understory-<part>` | `understory-ui`, `understory-manifest` |
 
 Every AWS name derives from the stack name — the buckets (`<stack>-iiif`,
